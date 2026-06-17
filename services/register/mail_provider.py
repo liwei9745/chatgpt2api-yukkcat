@@ -26,8 +26,8 @@ OUTLOOK_TOKEN_USED_FILE = DATA_DIR / "outlook_token_used.json"
 _outlook_token_state_lock = Lock()
 # in_use 超过该秒数视为陈旧（注册进程崩溃残留），可被重新领用
 OUTLOOK_IN_USE_STALE_SECONDS = 3600
-OUTLOOK_RECORDED_STATES = {"used", "in_use", "token_invalid", "failed"}
-OUTLOOK_UNAVAILABLE_STATES = {"used", "token_invalid", "failed"}
+OUTLOOK_RECORDED_STATES = {"used", "in_use", "login_required", "token_invalid", "failed"}
+OUTLOOK_UNAVAILABLE_STATES = {"used", "login_required", "token_invalid", "failed"}
 
 
 def _load_ddg_aliases() -> set[str]:
@@ -156,7 +156,7 @@ def reset_outlook_token_pool_state(scope: str = "all") -> int:
         if not store:
             return 0
         if str(scope) == "failed":
-            remove = {key for key, value in store.items() if str(value.get("state") or "") in {"failed", "token_invalid", "in_use"}}
+            remove = {key for key, value in store.items() if str(value.get("state") or "") in {"failed", "login_required", "token_invalid", "in_use"}}
             for key in remove:
                 store.pop(key, None)
             _save_outlook_token_state(store)
@@ -186,7 +186,7 @@ def prune_outlook_unused_credentials(credentials: list[dict[str, str]]) -> tuple
 def outlook_token_pool_stats(pool: list[dict[str, str]] | None = None) -> dict[str, int]:
     """统计邮箱池各状态数量。pool 为该 provider 当前导入的邮箱列表（用于算 unused）。"""
     store = _load_outlook_token_state()
-    counts = {"unused": 0, "in_use": 0, "used": 0, "token_invalid": 0, "failed": 0}
+    counts = {"unused": 0, "in_use": 0, "used": 0, "login_required": 0, "token_invalid": 0, "failed": 0}
     if pool:
         for credential in pool:
             entry = store.get(str(credential.get("email") or "").strip().lower())
@@ -1067,6 +1067,14 @@ OUTLOOK_IMAP_SCOPE = "offline_access https://outlook.office.com/IMAP.AccessAsUse
 OUTLOOK_DEFAULT_IMAP_HOST = "outlook.office365.com"
 
 
+def _is_outlook_scope_denied(error: Exception | str) -> bool:
+    text = str(error or "").lower()
+    return (
+        "aadsts70000" in text
+        or ("scope" in text and ("unauthorized" in text or "expired" in text or "grant" in text))
+    )
+
+
 class OutlookTokenError(RuntimeError):
     """refresh_token 换取 access_token 失败（凭据失效/权限不对），与“读邮件失败”区分。"""
 
@@ -1130,9 +1138,9 @@ class OutlookTokenProvider(BaseMailProvider):
         super().__init__(conf, str(entry.get("provider_ref") or ""))
         self.label = str(entry.get("label") or self.provider_ref)
         self.pool = _normalize_outlook_pool(entry.get("mailboxes") or entry.get("pool"))
-        self.mode = str(entry.get("mode") or "graph").strip().lower() or "graph"
+        self.mode = str(entry.get("mode") or "auto").strip().lower() or "auto"
         if self.mode not in {"graph", "imap", "auto"}:
-            self.mode = "graph"
+            self.mode = "auto"
         self.imap_host = str(entry.get("imap_host") or OUTLOOK_DEFAULT_IMAP_HOST).strip() or OUTLOOK_DEFAULT_IMAP_HOST
         self.message_limit = max(1, int(entry.get("message_limit") or 10))
         self.session = _create_session(conf)
@@ -1188,6 +1196,7 @@ class OutlookTokenProvider(BaseMailProvider):
             "provider_ref": self.provider_ref,
             "address": credential["email"],
             "label": self.label,
+            "password": credential.get("password", ""),
             "client_id": credential["client_id"],
             "refresh_token": credential["refresh_token"],
         }
@@ -1318,15 +1327,20 @@ class OutlookTokenProvider(BaseMailProvider):
         if not client_id or not refresh_token:
             raise RuntimeError("OutlookToken mailbox 缺少 client_id 或 refresh_token")
         errors: list[str] = []
+        graph_error: Exception | None = None
         if self.mode in {"graph", "auto"}:
             try:
                 access_token = self._access_token(mailbox, client_id, refresh_token, OUTLOOK_GRAPH_SCOPE)
                 return self._graph_messages(mailbox, access_token)
             except Exception as error:
-                if self.mode == "graph":
+                graph_error = error
+                if self.mode == "graph" and not _is_outlook_scope_denied(error):
                     raise
                 errors.append(f"graph: {error}")
-        if self.mode in {"imap", "auto"}:
+        should_try_imap = self.mode in {"imap", "auto"} or (
+            self.mode == "graph" and graph_error is not None and _is_outlook_scope_denied(graph_error)
+        )
+        if should_try_imap:
             try:
                 access_token = self._access_token(mailbox, client_id, refresh_token, OUTLOOK_IMAP_SCOPE)
                 return self._imap_messages(mailbox, access_token)
@@ -1334,6 +1348,8 @@ class OutlookTokenProvider(BaseMailProvider):
                 if self.mode == "imap":
                     raise
                 errors.append(f"imap: {error}")
+                if self.mode == "graph":
+                    raise RuntimeError("; ".join(errors)) from error
         if errors:
             raise RuntimeError("; ".join(errors))
         return []
@@ -1353,6 +1369,18 @@ class OutlookTokenProvider(BaseMailProvider):
         deadline = time.monotonic() + self.conf["wait_timeout"]
         while time.monotonic() < deadline:
             for message in self.fetch_recent_messages(mailbox):
+                received_after = mailbox.get("_received_after")
+                received_at = message.get("received_at")
+                if received_after and received_at:
+                    try:
+                        threshold = datetime.fromisoformat(str(received_after))
+                        if threshold.tzinfo is None:
+                            threshold = threshold.replace(tzinfo=timezone.utc)
+                        current = received_at if received_at.tzinfo else received_at.replace(tzinfo=timezone.utc)
+                        if current < threshold:
+                            continue
+                    except Exception:
+                        pass
                 ref = _message_tracking_ref(message)
                 if ref in seen_refs:
                     continue
@@ -1470,6 +1498,8 @@ def mark_mailbox_result(mailbox: dict, *, success: bool, error: Exception | str 
     reason = str(error or "").strip()
     if isinstance(error, OutlookTokenError) or "OutlookToken 刷新失败" in reason or "access_token" in reason:
         _set_outlook_token_state(address, "token_invalid", reason[:300])
+    elif "登录流" in reason or "login flow" in reason or "login_required" in reason:
+        _set_outlook_token_state(address, "login_required", reason[:300])
     else:
         _set_outlook_token_state(address, "failed", reason[:300])
 

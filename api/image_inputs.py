@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import base64
 import binascii
+import ipaddress
 import json
 import mimetypes
 import re
+import socket
 from pathlib import PurePosixPath
-from typing import Any, TypeGuard
+
 from urllib.parse import unquote, unquote_to_bytes, urlparse
 
 from curl_cffi import requests
@@ -263,12 +265,28 @@ def _download_image_url(url: str) -> ImageInput:
     parsed = urlparse(source)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise HTTPException(status_code=400, detail={"error": "image_url must be an http or https URL"})
+    hostname = (parsed.hostname or "").strip().lower()
+    if hostname in {"localhost", "localhost.localdomain", "127.0.0.1", "::1", "metadata.google.internal"}:
+        raise HTTPException(status_code=400, detail={"error": "image_url target not allowed"})
+    try:
+        addrinfo = socket.getaddrinfo(hostname, None)
+        for _, _, _, _, sockaddr in addrinfo:
+            try:
+                addr = ipaddress.ip_address(sockaddr[0])
+            except ValueError:
+                continue
+            if addr.is_private or addr.is_loopback or addr.is_link_local:
+                raise HTTPException(status_code=400, detail={"error": "image_url target not allowed"})
+    except HTTPException:
+        raise
+    except (socket.gaierror, OSError):
+        raise HTTPException(status_code=400, detail={"error": "image_url target not allowed"})
     try:
         response = requests.get(
             source,
             headers={"Accept": "image/*,*/*;q=0.8", "User-Agent": "chatgpt2api image fetcher"},
             timeout=60,
-            allow_redirects=True,
+            allow_redirects=False,
             **proxy_settings.build_session_kwargs(),
         )
     except Exception as exc:

@@ -203,7 +203,8 @@ def create_router() -> APIRouter:
         )
 
     @router.get("/files/{file_path:path}")
-    async def download_editable_file(file_path: str):
+    async def download_editable_file(file_path: str, authorization: str | None = Header(default=None)):
+        require_identity(authorization)
         try:
             path = await run_in_threadpool(editable_file_task_service.public_file_path, file_path)
         except Exception as exc:
